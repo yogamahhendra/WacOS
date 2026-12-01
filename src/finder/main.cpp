@@ -1,4 +1,4 @@
-﻿// Arquivos — gerenciador de arquivos no estilo do Finder (shell próprio, fase 4).
+// Arquivos — gerenciador de arquivos no estilo do Finder (shell próprio, fase 4).
 // Primeira entrega: visão de ícones, barra lateral translúcida, menu de contexto próprio,
 // arrastar e soltar, renomear no lugar. Roda ao lado do Explorer; não registra nada.
 //
@@ -264,7 +264,9 @@ static double NowMs();
 static void ConnectOpen(bool on);
 static void NetDeleteOpen(const std::wstring& parentUrl, const std::vector<std::wstring>& urls);
 static void AuthOpen(const std::wstring& targetPath, const std::wstring& serverKey,
-                     const std::wstring& host, bool isFtp, const std::wstring& error);
+                     const std::wstring& host, bool isFtp, const std::wstring& error,
+                     bool forceRegistered = false);
+static bool g_fromNetConnect = false;
 static std::wstring QlResolvedPath(const std::wstring& p) {
     if (!rede::IsFtpPath(p)) return p;
     auto it = g_ftpTempMap.find(p);
@@ -514,6 +516,7 @@ static std::pair<int, std::wstring> GroupOf(const Entry& e) {
         return { 8, Tr(L"Outros") };
     }
     if (g_groupBy == GROUP_DATE) {
+        if (!e.mtime) return { 5, Tr(L"Mais antigos") };
         FILETIME now; GetSystemTimeAsFileTime(&now);
         ULONGLONG n = ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime;
         double days = (double)(n - std::min(n, e.mtime)) / (10000000.0 * 86400);
@@ -526,9 +529,12 @@ static std::pair<int, std::wstring> GroupOf(const Entry& e) {
     }
     if (g_groupBy == GROUP_ADDED) {  // a data em que o arquivo chegou na pasta (criação; sem ela, a modificação)
         ULONGLONG t = e.ctime ? e.ctime : e.mtime;
-        FILETIME ft{ (DWORD)t, (DWORD)(t >> 32) }, lf;
+        if (!t) return { 1000, Tr(L"Mais antigos") };
+        FILETIME ft{ (DWORD)t, (DWORD)(t >> 32) }, lf{};
         SYSTEMTIME st{}, now{};
-        FileTimeToLocalFileTime(&ft, &lf); FileTimeToSystemTime(&lf, &st); GetLocalTime(&now);
+        if (!FileTimeToLocalFileTime(&ft, &lf) || !FileTimeToSystemTime(&lf, &st) || st.wYear <= 1601)
+            return { 1000, Tr(L"Mais antigos") };
+        GetLocalTime(&now);
         auto day = [](SYSTEMTIME s) {  // número do dia no calendário local (o "Hoje" vira à meia-noite, não 24 h depois)
             s.wHour = s.wMinute = s.wSecond = s.wMilliseconds = 0;
             FILETIME f{}; SystemTimeToFileTime(&s, &f);
@@ -1162,6 +1168,8 @@ static std::vector<Entry> ReadEntries(const std::wstring& folder) {
     std::vector<Entry> out;
     WIN32_FIND_DATAW fd;
     HANDLE f = FindFirstFileExW(Join(folder, L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    int uncZeroProbed = 0;
+    bool uncFolder = rede::IsUncPath(folder);
     if (f != INVALID_HANDLE_VALUE) {
         do {
             if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
@@ -1176,6 +1184,14 @@ static std::vector<Entry> ReadEntries(const std::wstring& folder) {
             e.mtime = ((ULONGLONG)fd.ftLastWriteTime.dwHighDateTime << 32) | fd.ftLastWriteTime.dwLowDateTime;
             e.size = ((ULONGLONG)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
             e.ctime = ((ULONGLONG)fd.ftCreationTime.dwHighDateTime << 32) | fd.ftCreationTime.dwLowDateTime;
+            if (!e.mtime && e.dir && uncFolder && uncZeroProbed < 32) {
+                uncZeroProbed++;
+                WIN32_FILE_ATTRIBUTE_DATA fad{};
+                if (GetFileAttributesExW(e.path.c_str(), GetFileExInfoStandard, &fad)) {
+                    e.mtime = ((ULONGLONG)fad.ftLastWriteTime.dwHighDateTime << 32) | fad.ftLastWriteTime.dwLowDateTime;
+                    if (!e.ctime) e.ctime = ((ULONGLONG)fad.ftCreationTime.dwHighDateTime << 32) | fad.ftCreationTime.dwLowDateTime;
+                }
+            }
             e.tags = 0;  // vem depois, numa thread (PedirEtiquetas)
             e.label = e.name;
             if (!e.dir && e.label.size() > 4 && !_wcsicmp(e.label.c_str() + e.label.size() - 4, L".lnk")) e.label.resize(e.label.size() - 4);
@@ -1324,9 +1340,19 @@ static void Navigate(const std::wstring& path, bool push = true, const std::wstr
         if (a == INVALID_FILE_ATTRIBUTES) Log(L"unidade %ls não abriu (tipo %u, erro %lu)", path.c_str(), t, GetLastError());
     }
     if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        DWORD uncErr = GetLastError();
         if (rede::IsUncPath(path)) {
             rede::ParsedTarget pt = rede::ParseTarget(path);
-            AuthOpen(pt.canonical, pt.serverKey, pt.host, false, Tr(L"Não foi possível acessar a pasta de rede"));
+            bool sg = true; std::wstring su, sp;
+            if (!g_fromNetConnect &&
+                (rede::IsSmbAuthError(uncErr) || rede::IsUncShareRoot(path)) &&
+                rede::HasSavedCred(pt.serverKey, sg, su, sp) && !sg && !su.empty()) {
+                StartNetworkConnect(pt.canonical, true, false, su, sp, true);
+                return;
+            }
+            bool guestBlocked = rede::IsGuestPolicyError(uncErr);
+            std::wstring msg = guestBlocked ? rede::FriendlySmbError(uncErr) : Tr(L"Não foi possível acessar a pasta de rede");
+            AuthOpen(pt.canonical, pt.serverKey, pt.host, false, msg, guestBlocked);
         } else {
             Flash(Tr(L"Não foi possível abrir ") + path);
         }
@@ -1344,6 +1370,7 @@ static void Navigate(const std::wstring& path, bool push = true, const std::wstr
     g_galleryX = 0;
     g_renameIdx = -1;
     g_folder = p;
+    if (rede::IsUncShareRoot(g_folder)) rede::AddRecent(g_folder);
     ApplyFolderGroup();
     g_search.SetText(L"", false);
     g_searchFocus = false;
@@ -3231,11 +3258,12 @@ static std::wstring SizeText(const Entry& e) {
 
 // "Hoje às 14:09", "Ontem às 10:30", "17 de jun. de 2024 às 20:33", como o Finder com datas relativas.
 static std::wstring DateText(ULONGLONG mtime) {
+    if (!mtime) return L"--";
     static const wchar_t* months[] = { L"jan.", L"fev.", L"mar.", L"abr.", L"mai.", L"jun.", L"jul.", L"ago.", L"set.", L"out.", L"nov.", L"dez." };
-    FILETIME ft{ (DWORD)mtime, (DWORD)(mtime >> 32) }, lft;
-    FileTimeToLocalFileTime(&ft, &lft);
-    SYSTEMTIME st, now;
-    FileTimeToSystemTime(&lft, &st);
+    FILETIME ft{ (DWORD)mtime, (DWORD)(mtime >> 32) }, lft{};
+    SYSTEMTIME st{}, now{};
+    if (!FileTimeToLocalFileTime(&ft, &lft) || !FileTimeToSystemTime(&lft, &st) || st.wYear <= 1601 || st.wMonth < 1 || st.wMonth > 12)
+        return L"--";
     GetLocalTime(&now);
     auto dayNum = [](const SYSTEMTIME& t) {
         FILETIME f; SystemTimeToFileTime(&t, &f);
@@ -3481,10 +3509,11 @@ static void DrawPreview(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidCo
     br->SetColor(pal.text);
     dc->DrawTextW(e.label.c_str(), (UINT32)e.label.size(), g_tfPreviewName, D2D1::RectF(area.left + 16, y, area.right - 16, y + 40), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     std::wstring info = e.dir ? (DriveInfo(e.path).empty() ? KindName(e) : KindName(e) + L" · " + DriveInfo(e.path)) : KindName(e) + L" · " + SizeText(e);  // pasta: sem o "--"
-    std::wstring date = Tr(L"Modificado: ") + DateText(e.mtime);
+    std::wstring dt = DateText(e.mtime);
+    std::wstring date = dt == L"--" ? L"" : (Tr(L"Modificado: ") + dt);
     br->SetColor(pal.text2);
     dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo, D2D1::RectF(area.left + 12, y + 42, area.right - 12, y + 60), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    dc->DrawTextW(date.c_str(), (UINT32)date.size(), g_tfPreviewInfo, D2D1::RectF(area.left + 12, y + 60, area.right - 12, y + 78), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+    if (!date.empty()) dc->DrawTextW(date.c_str(), (UINT32)date.size(), g_tfPreviewInfo, D2D1::RectF(area.left + 12, y + 60, area.right - 12, y + 78), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 static void DrawColumnsView(ID2D1DeviceContext* dc, const Palette& pal, ID2D1SolidColorBrush* br) {
@@ -3645,8 +3674,9 @@ static void DrawGalleryView(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Sol
                 DrawTagDots(dc, br, (lr.left + lr.right) / 2 - tw / 2 - dots - 6, lr.top + 10, e.tags, pal.content);
             }
         }
+        std::wstring dt = DateText(e.mtime);
         std::wstring info = !DriveInfo(e.path).empty() ? DriveInfo(e.path)  // disco: o espaço (issue #60)
-                          : (e.dir ? KindName(e) : KindName(e) + L" · " + SizeText(e)) + L" · " + DateText(e.mtime);
+                          : (e.dir ? KindName(e) : KindName(e) + L" · " + SizeText(e)) + (dt == L"--" ? L"" : (L" · " + dt));
         br->SetColor(pal.text2);
         dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo, D2D1::RectF(lr.left, lr.bottom + 2, lr.right, lr.bottom + 20), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
@@ -4463,8 +4493,11 @@ static void DrawQuickLookLeopard(ID2D1DeviceContext* dc, ID2D1SolidColorBrush* b
         br->SetColor(D2D1::ColorF(1, 1, 1, 0.6f));
         dc->DrawTextW(info.c_str(), (UINT32)info.size(), tfI, D2D1::RectF(body.left, y + 22, body.right, y + 38), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
         if (!audio) {
-            std::wstring date = Tr(L"Modificado: ") + DateText(e.mtime);
-            dc->DrawTextW(date.c_str(), (UINT32)date.size(), tfI, D2D1::RectF(body.left, y + 38, body.right, y + 54), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            std::wstring dt = DateText(e.mtime);
+            if (dt != L"--") {
+                std::wstring date = Tr(L"Modificado: ") + dt;
+                dc->DrawTextW(date.c_str(), (UINT32)date.size(), tfI, D2D1::RectF(body.left, y + 38, body.right, y + 54), br, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         }
     }
     if ((video && QlControlsVisible()) || audio) {  // os controles: barra escura com ⏵/⏸, tempos, linha do tempo e o som
@@ -4658,10 +4691,11 @@ static void DrawQuickLook(ID2D1DeviceContext* dc, const Palette& pal, ID2D1Solid
         std::wstring info = KindName(e);
         if (e.dir) { size_t n = ChildItems(e.path).size(); info += L" · " + std::to_wstring(n) + (n == 1 ? Tr(L" item") : Tr(L" itens")); }
         else info += L" · " + SizeText(e);
-        std::wstring date = Tr(L"Modificado: ") + DateText(e.mtime);
+        std::wstring dt = DateText(e.mtime);
+        std::wstring date = dt == L"--" ? L"" : (Tr(L"Modificado: ") + dt);
         br->SetColor(pal.text2);
         dc->DrawTextW(info.c_str(), (UINT32)info.size(), g_tfPreviewInfo, D2D1::RectF(body.left, y + 42, body.right, y + 60), br);
-        dc->DrawTextW(date.c_str(), (UINT32)date.size(), g_tfPreviewInfo, D2D1::RectF(body.left, y + 60, body.right, y + 78), br);
+        if (!date.empty()) dc->DrawTextW(date.c_str(), (UINT32)date.size(), g_tfPreviewInfo, D2D1::RectF(body.left, y + 60, body.right, y + 78), br);
     }
 
     // barra de título (por cima da foto, translúcida, como no Mac)
@@ -7311,6 +7345,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, h, 0 };
         TrackMouseEvent(&tme);
         D2D1_POINT_2F p = ToDip(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        NetOverlayHover(p);
         if (g_scrollDrag) { ScrollToThumbY(p.y - g_scrollDragOff); return 0; }
         if (g_colDrag) {
             float nw = std::round(std::clamp(g_colDragW0 + (p.x - g_colDragX0), ColLay::COL_MIN, ColLay::COL_MAX));
@@ -7870,10 +7905,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_connSheet.busy = false;
             AuthClose();
             BuildSidebar();
+            g_fromNetConnect = true;
             Navigate(r->targetPath, true);
+            g_fromNetConnect = false;
         } else if (r->needsAuth) {
             g_connSheet.busy = false;
-            AuthOpen(r->targetPath, r->serverKey, r->host, r->isFtp, g_authSheet.open ? r->error : L"");
+            bool showErr = g_authSheet.open || r->guestPolicyBlocked;
+            AuthOpen(r->targetPath, r->serverKey, r->host, r->isFtp,
+                     showErr ? r->error : L"", r->guestPolicyBlocked && !g_authSheet.open);
         } else {
             if (g_authSheet.open) { g_authSheet.busy = false; g_authSheet.error = r->error; }
             else if (g_connSheet.open) { g_connSheet.busy = false; g_connSheet.error = r->error; }
@@ -7889,7 +7928,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (!r->ok) {
             if (r->needsAuth) {
                 rede::ParsedTarget pt = rede::ParseTarget(r->path);
-                AuthOpen(r->path, r->serverKey, pt.host, pt.kind == rede::TargetKind::Ftp, r->error);
+                AuthOpen(r->path, r->serverKey, pt.host, pt.kind == rede::TargetKind::Ftp,
+                         r->error, r->guestPolicyBlocked && !g_authSheet.open);
             } else {
                 Flash(r->error.empty() ? Tr(L"Não foi possível concluir a ação") : r->error);
             }
